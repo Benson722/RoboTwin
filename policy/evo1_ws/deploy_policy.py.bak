@@ -1,0 +1,179 @@
+import json
+import asyncio
+import numpy as np
+import websockets
+
+
+def _to_uint8_rgb(img):
+    arr = np.asarray(img)
+    if arr.ndim == 2:
+        arr = np.stack([arr] * 3, axis=-1)
+    if arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+        arr = np.transpose(arr, (1, 2, 0))
+    if arr.shape[-1] == 4:
+        arr = arr[..., :3]
+    if arr.dtype != np.uint8:
+        if arr.max() <= 1.0:
+            arr = (arr * 255.0).clip(0, 255).astype(np.uint8)
+        else:
+            arr = arr.clip(0, 255).astype(np.uint8)
+    return arr
+
+
+def _pick_three_images(observation):
+    candidates = []
+
+    # most common
+    if isinstance(observation, dict):
+        for key in ["images", "image", "camera_obs", "rgb"]:
+            if key in observation and isinstance(observation[key], dict):
+                img_dict = observation[key]
+
+                # preferred orders
+                for keys in [
+                    ["image_1", "image_2", "image_3"],
+                    ["cam_high", "cam_left_wrist", "cam_right_wrist"],
+                    ["front", "left_wrist", "right_wrist"],
+                ]:
+                    if all(k in img_dict for k in keys):
+                        return [_to_uint8_rgb(img_dict[k]) for k in keys]
+
+                # fallback: first three sorted keys
+                sorted_keys = sorted(img_dict.keys())
+                for k in sorted_keys[:3]:
+                    candidates.append(_to_uint8_rgb(img_dict[k]))
+                if len(candidates) >= 3:
+                    return candidates[:3]
+
+    raise KeyError(
+        "Cannot find 3 camera images in observation. "
+        "Please print observation.keys() once and adjust _pick_three_images()."
+    )
+
+
+def _pick_state(observation):
+    if not isinstance(observation, dict):
+        raise TypeError("observation must be a dict")
+
+    for key in [
+        "qpos",
+        "state",
+        "robot_state",
+        "joint_positions",
+        "joint_pos",
+        "proprio",
+        "proprioception",
+    ]:
+        if key in observation:
+            arr = np.asarray(observation[key], dtype=np.float32).reshape(-1)
+            return arr
+
+    raise KeyError(
+        "Cannot find robot state in observation. "
+        "Please print observation.keys() once and adjust _pick_state()."
+    )
+
+
+class Evo1WSModel:
+    def __init__(self, usr_args):
+        self.ws_uri = usr_args.get("ws_uri", "ws://127.0.0.1:9000")
+        self.action_chunk_exec = int(usr_args.get("action_chunk_exec", 10))
+        self.max_state_dim = int(usr_args.get("max_state_dim", 24))
+        self.task_to_embodiment = usr_args.get("task_to_embodiment", {})
+        self.obs_cache = []
+        self.current_task_name = None
+        self.current_instruction = None
+
+    def set_task(self, task_name, instruction):
+        self.current_task_name = task_name
+        self.current_instruction = instruction
+
+    def update_obs(self, obs):
+        self.obs_cache.append(obs)
+        if len(self.obs_cache) > 1:
+            self.obs_cache = self.obs_cache[-1:]
+
+    def reset(self):
+        self.obs_cache = []
+        self.current_task_name = None
+        self.current_instruction = None
+
+    def _encode_payload(self, obs):
+        images = _pick_three_images(obs)
+        state = _pick_state(obs)
+
+        state_dim = len(state)
+        if state_dim > self.max_state_dim:
+            raise ValueError(f"state dim {state_dim} > max_state_dim {self.max_state_dim}")
+
+        state_pad = np.pad(state, (0, self.max_state_dim - state_dim), constant_values=0)
+        action_mask = [1] * state_dim + [0] * (self.max_state_dim - state_dim)
+
+        task_name = self.current_task_name
+        if task_name is None:
+            raise ValueError("current_task_name is None")
+
+        embodiment_id = int(self.task_to_embodiment[task_name])
+
+        payload = {
+            "image": [img.tolist() for img in images],
+            "image_mask": [1, 1, 1],
+            "state": state_pad.astype(float).tolist(),
+            "action_mask": [action_mask],
+            "prompt": self.current_instruction,
+            "embodiment_id": embodiment_id,
+        }
+        return payload, state_dim
+
+    async def _infer_async(self, payload):
+        async with websockets.connect(self.ws_uri, max_size=100_000_000) as ws:
+            await ws.send(json.dumps(payload))
+            result = await ws.recv()
+            return json.loads(result)
+
+    def get_action(self):
+        if len(self.obs_cache) == 0:
+            raise RuntimeError("obs_cache is empty")
+
+        obs = self.obs_cache[-1]
+        payload, state_dim = self._encode_payload(obs)
+
+        action_chunk = asyncio.run(self._infer_async(payload))
+        action_chunk = np.asarray(action_chunk, dtype=np.float32)
+
+        exec_n = min(self.action_chunk_exec, len(action_chunk))
+        actions = action_chunk[:exec_n, :state_dim]
+        return actions
+
+
+def encode_obs(observation):
+    return observation
+
+
+def get_model(usr_args):
+    return Evo1WSModel(usr_args)
+
+
+def eval(TASK_ENV, model, observation):
+    obs = encode_obs(observation)
+    instruction = TASK_ENV.get_instruction()
+    task_name = TASK_ENV.task_name if hasattr(TASK_ENV, "task_name") else None
+    if task_name is None:
+        raise AttributeError("TASK_ENV.task_name not found")
+
+    model.set_task(task_name, instruction)
+
+    if len(model.obs_cache) == 0:
+        model.update_obs(obs)
+
+    actions = model.get_action()
+
+    for action in actions:
+        TASK_ENV.take_action(action, action_type='qpos')
+        observation = TASK_ENV.get_obs()
+        obs = encode_obs(observation)
+        model.update_obs(obs)
+
+
+def reset_model(model):
+    model.reset()

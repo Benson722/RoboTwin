@@ -22,9 +22,12 @@ assets/*
 policy/weights/*
 
 envs/curobo/*
-
+policy/pi0/training_data
 .vscode
 /config.json
 
 /*.json*
-/*.txt
+/*.txttask_config.zip
+data/
+task_config.zip
+data/

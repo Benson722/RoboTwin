@@ -1,0 +1,16 @@
+policy_name: null
+task_name: null
+task_config: null
+ckpt_setting: null
+seed: null
+instruction_type: unseen
+
+ws_uri: ws://127.0.0.1:9000
+action_chunk_exec: 10
+max_state_dim: 24
+
+task_to_embodiment:
+  click_alarmclock: 0
+  dump_bin_bigbin: 0
+  place_bread_basket: 1
+  place_can_basket: 1

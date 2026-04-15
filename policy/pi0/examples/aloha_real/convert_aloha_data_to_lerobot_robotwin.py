@@ -60,10 +60,15 @@ def create_empty_dataset(
         "right_gripper",
     ]
 
+    # cameras = [
+    #     "cam_high",
+    #     "cam_left_wrist",
+    #     "cam_right_wrist",
+    # ]
     cameras = [
-        "cam_high",
-        "cam_left_wrist",
-        "cam_right_wrist",
+        "image_1",
+        "image_2",
+        "image_3",
     ]
 
     features = {
@@ -167,6 +172,41 @@ def load_raw_images_per_camera(ep: h5py.File, cameras: list[str]) -> dict[str, n
     return imgs_per_cam
 
 
+# def load_raw_episode_data(
+#     ep_path: Path,
+# ) -> tuple[
+#         dict[str, np.ndarray],
+#         torch.Tensor,
+#         torch.Tensor,
+#         torch.Tensor | None,
+#         torch.Tensor | None,
+# ]:
+#     with h5py.File(ep_path, "r") as ep:
+#         state = torch.from_numpy(ep["/observations/qpos"][:])
+#         action = torch.from_numpy(ep["/action"][:])
+
+#         velocity = None
+#         if "/observations/qvel" in ep:
+#             velocity = torch.from_numpy(ep["/observations/qvel"][:])
+
+#         effort = None
+#         if "/observations/effort" in ep:
+#             effort = torch.from_numpy(ep["/observations/effort"][:])
+
+#         imgs_per_cam = load_raw_images_per_camera(
+#             ep,
+#             [
+#                 # "cam_high",
+#                 # "cam_left_wrist",
+#                 # "cam_right_wrist",
+#                 "image_1",
+#                 "image_2",
+#                 "image_3",
+#             ],
+#         )
+
+#     return imgs_per_cam, state, action, velocity, effort
+
 def load_raw_episode_data(
     ep_path: Path,
 ) -> tuple[
@@ -188,17 +228,20 @@ def load_raw_episode_data(
         if "/observations/effort" in ep:
             effort = torch.from_numpy(ep["/observations/effort"][:])
 
-        imgs_per_cam = load_raw_images_per_camera(
-            ep,
-            [
-                "cam_high",
-                "cam_left_wrist",
-                "cam_right_wrist",
-            ],
-        )
+        # --- 映射逻辑：读取 RoboTwin 原始 Key，映射为 image_n ---
+        raw_cam_names = ["cam_high", "cam_left_wrist", "cam_right_wrist"]
+        
+        # 调用原始加载函数读取图像数据
+        raw_imgs = load_raw_images_per_camera(ep, raw_cam_names)
+
+        # 转换为训练脚本预期的 Key
+        imgs_per_cam = {
+            "image_1": raw_imgs["cam_high"],
+            "image_2": raw_imgs["cam_left_wrist"],
+            "image_3": raw_imgs["cam_right_wrist"],
+        }
 
     return imgs_per_cam, state, action, velocity, effort
-
 
 def populate_dataset(
     dataset: LeRobotDataset,
@@ -251,7 +294,7 @@ def port_aloha(
     episodes: list[int] | None = None,
     push_to_hub: bool = False,
     is_mobile: bool = False,
-    mode: Literal["video", "image"] = "image",
+    mode: Literal["video", "image"] = "video",
     dataset_config: DatasetConfig = DEFAULT_DATASET_CONFIG,
 ):
     if (HF_LEROBOT_HOME / repo_id).exists():
